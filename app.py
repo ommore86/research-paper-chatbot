@@ -52,7 +52,7 @@ def get_llm():
     logger.info("Initializing Groq LLM...")
 
     return ChatGroq(
-        model="llama-3.1-8b-instant",
+        model="openai/gpt-oss-20b",
         temperature=0.3,
         max_tokens=512,
         api_key=api_key
