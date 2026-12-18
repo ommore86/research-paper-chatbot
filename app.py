@@ -1,4 +1,8 @@
-import os, uuid, gc
+
+import os
+import uuid
+import gc
+import logging
 from functools import lru_cache
 
 from flask import Flask, render_template, request, jsonify
@@ -8,107 +12,202 @@ import PyPDF2
 
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
-# from langchain_huggingface import (
-#     HuggingFaceEmbeddings,
-#     HuggingFaceEndpoint,
-#     ChatHuggingFace,
-# )
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_groq import ChatGroq
 from langchain.chains import RetrievalQA
 
 load_dotenv()
-UPLOAD_FOLDER = os.path.join("/tmp", "uploads")
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+UPLOAD_FOLDER = "/tmp/uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 os.environ["HF_HOME"] = "/tmp/huggingface"
-os.environ["TRANSFORMERS_CACHE"] = "/tmp/huggingface/transformers"
-os.environ["HF_DATASETS_CACHE"] = "/tmp/huggingface/datasets"
-
 
 app = Flask(__name__)
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
-qa_chains: dict[str, RetrievalQA] = {}
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+
+qa_chains = {}
+
 
 @lru_cache(maxsize=1)
 def get_embedder():
+    logger.info("Loading embedding model...")
+
     return HuggingFaceEmbeddings(
         model_name="sentence-transformers/all-MiniLM-L6-v2"
     )
 
+
 @lru_cache(maxsize=1)
 def get_llm():
-    # return ChatHuggingFace(
-    #     llm=HuggingFaceEndpoint(
-    #         repo_id="mistralai/Mixtral-8x7B-Instruct-v0.1",
-    #         temperature=0.3,
-    #         max_new_tokens=512,
-    #     )
-    # )
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is not configured.")
+
+    logger.info("Initializing Groq LLM...")
+
     return ChatGroq(
-        model_name="llama-3.1-8b-instant", # other options - llama-3.3-70b-versatile(very accurate), mistral-saba-24b(unlimited)
+        model="llama-3.1-8b-instant",
         temperature=0.3,
         max_tokens=512,
+        api_key=api_key
     )
 
-def extract_text_from_pdf(path: str) -> str:
+
+def extract_text_from_pdf(path):
+    text_parts = []
+
     with open(path, "rb") as f:
         reader = PyPDF2.PdfReader(f)
-        return "".join(p.extract_text() or "" for p in reader.pages)
 
-def build_qa_for_pdf(path: str) -> RetrievalQA:
+        if reader.is_encrypted:
+            raise ValueError("Encrypted PDFs are not supported.")
+
+        for page in reader.pages:
+            text_parts.append(page.extract_text() or "")
+
+    return "\n".join(text_parts).strip()
+
+
+def build_qa_for_pdf(path):
+
     text = extract_text_from_pdf(path)
-    chunks = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)\
-             .split_text(text)
 
-    store = FAISS.from_texts(chunks, get_embedder())
-    retriever = store.as_retriever(search_type="mmr", search_kwargs={"k": 5})
-    return RetrievalQA.from_chain_type(llm=get_llm(), retriever=retriever)
+    if not text:
+        raise ValueError(
+            "No readable text found. This may be a scanned PDF."
+        )
 
-@app.route("/healthz")
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=1000,
+        chunk_overlap=200
+    )
+
+    chunks = splitter.split_text(text)
+
+    if not chunks:
+        raise ValueError("Could not generate text chunks.")
+
+    logger.info("Generated %d chunks.", len(chunks))
+
+    embedding = get_embedder()
+
+    vectorstore = FAISS.from_texts(
+        chunks,
+        embedding
+    )
+
+    retriever = vectorstore.as_retriever(
+        search_type="mmr",
+        search_kwargs={"k": min(5, len(chunks))}
+    )
+
+    qa = RetrievalQA.from_chain_type(
+        llm=get_llm(),
+        chain_type="stuff",
+        retriever=retriever
+    )
+
+    return qa
+
+
+@app.route("/healthz", methods=["GET"])
 def healthz():
-    return "ok", 200
+    return jsonify({"status": "healthy"}), 200
+
 
 @app.route("/", methods=["GET"])
 def index():
     return render_template("index.html")
 
-@app.post("/upload")
+
+@app.route("/upload", methods=["POST"])
 def upload_file():
+
     file = request.files.get("file")
-    if not file or not file.filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Please upload a valid PDF."}), 400
+
+    if not file or not file.filename:
+        return jsonify({"error": "Please select a PDF."}), 400
+
+    if not file.filename.lower().endswith(".pdf"):
+        return jsonify({"error": "Only PDF files are supported."}), 400
 
     filename = f"{uuid.uuid4()}_{secure_filename(file.filename)}"
-    path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-    file.save(path)
+    path = os.path.join(UPLOAD_FOLDER, filename)
 
     try:
-        qa_chains[filename] = build_qa_for_pdf(path)
-        return jsonify({"file_id": filename}), 200
-    except Exception as e:
-        return jsonify({"error": f"Error building chain: {e}"}), 500
+        file.save(path)
 
-@app.post("/ask")
+        qa_chains[filename] = build_qa_for_pdf(path)
+
+        logger.info("Successfully processed PDF: %s", filename)
+
+        return jsonify({
+            "file_id": filename,
+            "message": "PDF uploaded and processed successfully."
+        }), 200
+
+    except Exception as e:
+        logger.exception("PDF processing failed")
+
+        qa_chains.pop(filename, None)
+
+        return jsonify({
+            "error": str(e) if isinstance(e, ValueError)
+            else "PDF processing failed. Check server logs."
+        }), 500
+
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+@app.route("/ask", methods=["POST"])
 def ask_question():
-    data = request.get_json(force=True)
-    file_id  = data.get("file_id")
+
+    data = request.get_json(silent=True) or {}
+
+    file_id = data.get("file_id")
     question = (data.get("question") or "").strip()
 
     if not file_id or not question:
-        return jsonify({"error": "Missing file_id or question."}), 400
+        return jsonify({
+            "error": "Missing file ID or question."
+        }), 400
 
     qa_chain = qa_chains.get(file_id)
+
     if not qa_chain:
-        return jsonify({"error": "File not found or expired."}), 404
+        return jsonify({
+            "error": "PDF not found. Please upload it again."
+        }), 404
 
     try:
         result = qa_chain.invoke({"query": question})
-        answer = result["result"] if isinstance(result, dict) else result
-        gc.collect()
+
+        answer = result.get("result", "")
+
         return jsonify({"answer": answer}), 200
-    except Exception as e:
-        return jsonify({"error": f"Error: {e}"}), 500
+
+    except Exception:
+        logger.exception("Question answering failed")
+
+        return jsonify({
+            "error": "Could not generate an answer. Please try again."
+        }), 500
+
+
+@app.errorhandler(413)
+def file_too_large(error):
+    return jsonify({
+        "error": "PDF exceeds the 20 MB upload limit."
+    }), 413
+
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(host="0.0.0.0", port=7860, debug=False)
